@@ -6,6 +6,7 @@ import os
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -256,21 +257,28 @@ def main():
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
-    last_poll = 0.0
-    cached = fetch_vitals()
-    cached_frame = render_frame(cached)
+    state_lock = threading.Lock()
+    state = {"frame": render_frame({"ok": False, "err": "Loading Proxmox vitals...", "status": {}, "zfs": [], "lxc": [], "disks": []})}
+
+    def poll_loop():
+        while True:
+            data = fetch_vitals()
+            frame = render_frame(data)
+            with state_lock:
+                state["frame"] = frame
+            time.sleep(POLL_INTERVAL)
+
+    threading.Thread(target=poll_loop, daemon=True).start()
     frame_interval = 1.0 / FPS
 
     try:
         while True:
             t0 = time.monotonic()
-            if t0 - last_poll >= POLL_INTERVAL:
-                cached = fetch_vitals()
-                cached_frame = render_frame(cached)
-                last_poll = t0
             if proc.poll() is not None:
                 sys.exit(proc.returncode or 1)
-            proc.stdin.write(cached_frame)
+            with state_lock:
+                frame = state["frame"]
+            proc.stdin.write(frame)
             proc.stdin.flush()
             elapsed = time.monotonic() - t0
             if elapsed < frame_interval:
