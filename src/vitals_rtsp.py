@@ -17,7 +17,7 @@ PVE_TOKEN_ID = os.environ.get("PVE_TOKEN_ID", "")
 PVE_TOKEN_SECRET = os.environ.get("PVE_TOKEN_SECRET", "")
 RTSP_OUT = os.environ.get("RTSP_OUT", "rtsp://127.0.0.1:554/vitals")
 WIDTH, HEIGHT = 1280, 720
-FPS = int(os.environ.get("FPS", "2"))
+FPS = int(os.environ.get("FPS", "5"))
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "2.0"))
 
 SSL_CTX = ssl._create_unverified_context()
@@ -56,7 +56,7 @@ def pve_get(path: str):
         url,
         headers={"Authorization": f"PVEAPIToken={PVE_TOKEN_ID}={PVE_TOKEN_SECRET}"},
     )
-    with urllib.request.urlopen(req, context=SSL_CTX, timeout=4) as resp:
+    with urllib.request.urlopen(req, context=SSL_CTX, timeout=15) as resp:
         return json.loads(resp.read().decode()).get("data")
 
 
@@ -77,13 +77,21 @@ def fmt_uptime(sec: int) -> str:
     return f"{h}h {m}m"
 
 
+_DISK_CACHE = {"zfs": [], "disks": [], "ts": 0.0}
+
+
 def fetch_vitals() -> dict:
-    out = {"ok": False, "err": "", "status": {}, "zfs": [], "lxc": [], "disks": []}
+    out = {"ok": False, "err": "", "status": {}, "zfs": _DISK_CACHE["zfs"], "lxc": [], "disks": _DISK_CACHE["disks"]}
     try:
         out["status"] = pve_get(f"/nodes/{PVE_NODE}/status") or {}
-        out["zfs"] = pve_get(f"/nodes/{PVE_NODE}/disks/zfs") or []
         out["lxc"] = sorted(pve_get(f"/nodes/{PVE_NODE}/lxc") or [], key=lambda x: int(x.get("vmid", 0)))
-        out["disks"] = pve_get(f"/nodes/{PVE_NODE}/disks/list") or []
+        now = time.monotonic()
+        if now - _DISK_CACHE["ts"] >= 30.0 or not _DISK_CACHE["zfs"]:
+            _DISK_CACHE["zfs"] = pve_get(f"/nodes/{PVE_NODE}/disks/zfs") or []
+            _DISK_CACHE["disks"] = pve_get(f"/nodes/{PVE_NODE}/disks/list") or []
+            _DISK_CACHE["ts"] = now
+        out["zfs"] = _DISK_CACHE["zfs"]
+        out["disks"] = _DISK_CACHE["disks"]
         out["ok"] = True
     except Exception as exc:
         out["err"] = str(exc)[:90]
