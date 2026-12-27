@@ -89,7 +89,10 @@ def fetch_vitals() -> dict:
         now = time.monotonic()
         if now - _DISK_CACHE["ts"] >= 30.0 or not _DISK_CACHE["zfs"]:
             _DISK_CACHE["zfs"] = pve_get(f"/nodes/{PVE_NODE}/disks/zfs") or []
-            _DISK_CACHE["disks"] = pve_get(f"/nodes/{PVE_NODE}/disks/list") or []
+            try:
+                _DISK_CACHE["disks"] = pve_get(f"/nodes/{PVE_NODE}/disks/list?skipsmart=1") or []
+            except Exception:
+                pass
             _DISK_CACHE["ts"] = now
         out["zfs"] = _DISK_CACHE["zfs"]
         out["disks"] = _DISK_CACHE["disks"]
