@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render Proxmox VE server vitals as a 1280x720 H.264 RTSP alert popup via FFmpeg + MediaMTX."""
+"""Render Proxmox VE server vitals + 4 dedicated compact alert popups as H.264 RTSP streams."""
 
 import json
 import os
@@ -16,9 +16,11 @@ PVE_HOST = os.environ.get("PVE_HOST", "https://192.168.0.3:8006")
 PVE_NODE = os.environ.get("PVE_NODE", "pve")
 PVE_TOKEN_ID = os.environ.get("PVE_TOKEN_ID", "")
 PVE_TOKEN_SECRET = os.environ.get("PVE_TOKEN_SECRET", "")
-RTSP_OUT = os.environ.get("RTSP_OUT", "rtsp://127.0.0.1:554/vitals")
+RTSP_BASE = os.environ.get("RTSP_BASE", "rtsp://127.0.0.1:554")
 WIDTH, HEIGHT = 1280, 720
+AW, AH = 640, 180
 FPS = int(os.environ.get("FPS", "5"))
+ALERT_FPS = 2
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "2.0"))
 
 SSL_CTX = ssl._create_unverified_context()
@@ -50,6 +52,9 @@ F_HDR = load_font(17, bold=True)
 F_BODY = load_font(16)
 F_BIG = load_font(28, bold=True)
 F_MONO = load_font(14, mono=True)
+F_ATITLE = load_font(22, bold=True)
+F_ABIG = load_font(30, bold=True)
+F_ABODY = load_font(16)
 
 
 def pve_get(path: str):
@@ -101,51 +106,98 @@ def fetch_vitals() -> dict:
     return out
 
 
-def evaluate_alerts(data: dict):
-    """Return (severity, headline, detail) where severity is OK, WARN, or CRIT."""
+def evaluate_issues(data: dict) -> dict:
+    """Return per-category alert dicts for disk, space, ram, cpu, plus overall."""
     if not data["ok"]:
-        return "CRIT", "PROXMOX API UNREACHABLE", data.get("err", "Connection failed")
-
-    issues = []
-    sev = "OK"
-
-    def bump(level: str, msg: str):
-        nonlocal sev
-        issues.append(msg)
-        if level == "CRIT":
-            sev = "CRIT"
-        elif level == "WARN" and sev != "CRIT":
-            sev = "WARN"
+        err = data.get("err", "API unreachable")
+        return {
+            "overall": ("CRIT", "PROXMOX API UNREACHABLE", err),
+            "disk": ("CRIT", "DISK / API ERROR", "PVE API unreachable", err),
+            "space": ("OK", "DISK SPACE OK", "Nominal", "Waiting for PVE API"),
+            "ram": ("OK", "MEMORY OK", "Nominal", "Waiting for PVE API"),
+            "cpu": ("OK", "CPU OK", "Nominal", "Waiting for PVE API"),
+        }
 
     st = data["status"]
+    cpu_pct = float(st.get("cpu", 0.0)) * 100.0
+    cpus = st.get("cpuinfo", {}).get("cpus", 0)
+    loads = st.get("loadavg", ["0", "0", "0"])
+    mem = st.get("memory", {})
+    mem_used = float(mem.get("used", 0))
+    mem_total = max(1.0, float(mem.get("total", 1)))
+    mem_pct = (mem_used / mem_total) * 100.0
     rootfs = st.get("rootfs", {})
-    root_pct = (float(rootfs.get("used", 0)) / max(1.0, float(rootfs.get("total", 1)))) * 100.0
-    if root_pct >= 95:
-        bump("CRIT", f"Root / at {root_pct:.0f}%")
-    elif root_pct >= 85:
-        bump("WARN", f"Root / at {root_pct:.0f}%")
+    root_used = float(rootfs.get("used", 0))
+    root_total = max(1.0, float(rootfs.get("total", 1)))
+    root_pct = (root_used / root_total) * 100.0
 
+    # 1. Disk / ZFS health
+    bad_pools = [f"{p.get('name')} ({p.get('health')})" for p in data["zfs"] if p.get("health") != "ONLINE"]
+    if bad_pools:
+        disk_alert = ("CRIT", "DISK / ZFS FAILURE", ", ".join(bad_pools[:2]), "Check ZFS pool & SMART status on PVE")
+    else:
+        disk_alert = ("OK", "DISKS / ZFS HEALTHY", f"{len(data['zfs'])} pools ONLINE", "No SMART or pool errors detected")
+
+    # 2. Disk Space
+    space_msgs = []
+    space_sev = "OK"
+    if root_pct >= 95:
+        space_sev = "CRIT"
+        space_msgs.append(f"root / {root_pct:.0f}%")
+    elif root_pct >= 85:
+        space_sev = "WARN"
+        space_msgs.append(f"root / {root_pct:.0f}%")
     for p in data["zfs"]:
         name = p.get("name", "?")
-        health = p.get("health", "UNKNOWN")
+        if name == "MediaNAS":
+            continue
         pct = (float(p.get("alloc", 0)) / max(1.0, float(p.get("size", 1)))) * 100.0
-        if health != "ONLINE":
-            bump("CRIT", f"ZFS pool {name} is {health}")
-        if name != "MediaNAS":
-            if pct >= 95:
-                bump("CRIT", f"ZFS {name} at {pct:.0f}%")
-            elif pct >= 85:
-                bump("WARN", f"ZFS {name} at {pct:.0f}%")
+        if pct >= 95:
+            space_sev = "CRIT"
+            space_msgs.append(f"{name} {pct:.0f}%")
+        elif pct >= 85:
+            if space_sev != "CRIT":
+                space_sev = "WARN"
+            space_msgs.append(f"{name} {pct:.0f}%")
+    if space_msgs:
+        space_alert = (space_sev, "LOW DISK SPACE", " | ".join(space_msgs[:2]), f"Root / {fmt_bytes(root_used)}/{fmt_bytes(root_total)}")
+    else:
+        space_alert = ("OK", "DISK SPACE OK", f"Root / {root_pct:.1f}%", f"{fmt_bytes(root_used)} / {fmt_bytes(root_total)} used")
 
-    cpu_pct = float(st.get("cpu", 0.0)) * 100.0
+    # 3. RAM
+    if mem_pct >= 95:
+        ram_alert = ("CRIT", "CRITICAL RAM USAGE", f"{mem_pct:.1f}% USED", f"{fmt_bytes(mem_used)} / {fmt_bytes(mem_total)}")
+    elif mem_pct >= 85:
+        ram_alert = ("WARN", "HIGH RAM USAGE", f"{mem_pct:.1f}% USED", f"{fmt_bytes(mem_used)} / {fmt_bytes(mem_total)}")
+    else:
+        ram_alert = ("OK", "MEMORY OK", f"{mem_pct:.1f}%", f"{fmt_bytes(mem_used)} / {fmt_bytes(mem_total)}")
+
+    # 4. CPU
     if cpu_pct >= 95:
-        bump("WARN", f"High CPU {cpu_pct:.0f}%")
+        cpu_alert = ("CRIT", "CRITICAL CPU SPIKE", f"{cpu_pct:.1f}% ({cpus} vCPU)", f"Load: {loads[0]} {loads[1]} {loads[2]}")
+    elif cpu_pct >= 85:
+        cpu_alert = ("WARN", "HIGH CPU LOAD", f"{cpu_pct:.1f}% ({cpus} vCPU)", f"Load: {loads[0]} {loads[1]} {loads[2]}")
+    else:
+        cpu_alert = ("OK", "CPU OK", f"{cpu_pct:.1f}%", f"{cpus} vCPUs | Load {loads[0]} {loads[1]}")
 
-    if sev == "CRIT":
-        return "CRIT", "CRITICAL SERVER ALERT", "  |  ".join(issues[:3])
-    if sev == "WARN":
-        return "WARN", "SERVER WARNING", "  |  ".join(issues[:3])
-    return "OK", "ALL SYSTEMS NOMINAL", "All ZFS pools ONLINE, CPU/Memory/Disks within normal thresholds"
+    # Overall
+    all_issues = []
+    ov_sev = "OK"
+    for a in (disk_alert, space_alert, ram_alert, cpu_alert):
+        if a[0] != "OK":
+            all_issues.append(f"{a[1]}: {a[2]}")
+            if a[0] == "CRIT":
+                ov_sev = "CRIT"
+            elif ov_sev != "CRIT":
+                ov_sev = "WARN"
+    if ov_sev == "CRIT":
+        overall = ("CRIT", "CRITICAL SERVER ALERT", "  |  ".join(all_issues[:2]))
+    elif ov_sev == "WARN":
+        overall = ("WARN", "SERVER WARNING", "  |  ".join(all_issues[:2]))
+    else:
+        overall = ("OK", "ALL SYSTEMS NOMINAL", "All ZFS pools ONLINE, CPU/Memory/Disks within normal thresholds")
+
+    return {"overall": overall, "disk": disk_alert, "space": space_alert, "ram": ram_alert, "cpu": cpu_alert}
 
 
 def draw_bar(d: ImageDraw.ImageDraw, x: int, y: int, w: int, h: int, frac: float, fg: str):
@@ -164,34 +216,50 @@ def pct_color(pct: float) -> str:
     return "#22c55e"
 
 
-def render_frame(data: dict) -> bytes:
-    sev, headline, detail = evaluate_alerts(data)
+THEMES = {
+    "CRIT": ("#ef4444", "#7f1d1d", "#fecaca", "#450a0a"),
+    "WARN": ("#f59e0b", "#78350f", "#fde68a", "#451a03"),
+    "OK":   ("#22c55e", "#14532d", "#bbf7d0", "#052e16"),
+}
 
-    themes = {
-        "CRIT": ("#ef4444", "#7f1d1d", "#fecaca", "#450a0a"),
-        "WARN": ("#f59e0b", "#78350f", "#fde68a", "#451a03"),
-        "OK":   ("#22c55e", "#14532d", "#bbf7d0", "#052e16"),
-    }
-    accent, hdr_bg, badge_fg, banner_bg = themes[sev]
+
+def render_alert_card(alert_tuple) -> bytes:
+    sev, title, big_val, sub = alert_tuple
+    accent, hdr_bg, badge_fg, body_bg = THEMES[sev]
+    im = Image.new("RGB", (AW, AH), "#090d16")
+    d = ImageDraw.Draw(im)
+
+    d.rounded_rectangle((4, 4, AW - 4, AH - 4), radius=12, fill="#0b1120", outline=accent, width=5)
+    d.rounded_rectangle((9, 9, AW - 9, 52), radius=8, fill=hdr_bg)
+    d.text((20, 18), title, font=F_ATITLE, fill="#ffffff")
+
+    d.rounded_rectangle((AW - 108, 16, AW - 20, 45), radius=6, fill=body_bg, outline=accent, width=2)
+    d.text((AW - 86, 22), sev, font=F_HDR, fill=badge_fg)
+
+    d.text((22, 68), big_val[:34], font=F_ABIG, fill=badge_fg)
+    d.text((22, 114), sub[:54], font=F_ABODY, fill="#e2e8f0")
+    now_str = datetime.now(timezone.utc).strftime("PVE  //  %H:%M:%S UTC")
+    d.text((22, 146), now_str, font=F_MONO, fill="#94a3b8")
+    return im.tobytes()
+
+
+def render_frame(data: dict, issues: dict) -> bytes:
+    sev, headline, detail = issues["overall"]
+    accent, hdr_bg, badge_fg, banner_bg = THEMES[sev]
 
     im = Image.new("RGB", (WIDTH, HEIGHT), "#090d16")
     d = ImageDraw.Draw(im)
 
-    # Outer popup modal frame (6px glowing border)
     d.rounded_rectangle((6, 6, WIDTH - 6, HEIGHT - 6), radius=16, fill="#0b1120", outline=accent, width=6)
-
-    # Popup title bar
     d.rounded_rectangle((12, 12, WIDTH - 12, 74), radius=10, fill=hdr_bg)
     d.text((28, 25), f"PROXMOX ALERT  //  {PVE_NODE.upper()}", font=F_TITLE, fill="#ffffff")
 
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     d.text((WIDTH - 252, 33), now_str, font=F_MONO, fill="#e2e8f0")
 
-    # Severity pill
     d.rounded_rectangle((WIDTH - 395, 25, WIDTH - 270, 61), radius=8, fill=banner_bg, outline=accent, width=2)
     d.text((WIDTH - 365, 33), sev, font=F_HDR, fill=badge_fg)
 
-    # Alert summary banner
     d.rounded_rectangle((24, 86, WIDTH - 24, 152), radius=10, fill=banner_bg, outline=accent, width=2)
     d.text((42, 94), headline, font=F_BANNER, fill=badge_fg)
     d.text((42, 124), detail[:105], font=F_BODY, fill="#f8fafc")
@@ -214,7 +282,6 @@ def render_frame(data: dict) -> bytes:
     uptime = fmt_uptime(st.get("uptime", 0))
     kver = st.get("kversion", "").split(" ")[1] if " " in st.get("kversion", "") else st.get("kversion", "")
 
-    # 4 metric cards
     cards = [
         ("CPU USAGE", f"{cpu_pct:.1f}%", f"{cpus} vCPUs | Load {loads[0]} {loads[1]}", cpu_pct / 100.0),
         ("MEMORY", f"{mem_pct:.1f}%", f"{fmt_bytes(mem_used)} / {fmt_bytes(mem_total)}", mem_pct / 100.0),
@@ -231,7 +298,6 @@ def render_frame(data: dict) -> bytes:
         if frac >= 0:
             draw_bar(d, cx + 16, 254, cw - 32, 8, frac, pct_color(frac * 100.0))
 
-    # Left panel: ZFS Pools
     d.rounded_rectangle((24, 286, 624, 692), radius=10, fill="#111827", outline="#1e293b", width=2)
     d.text((42, 300), "ZFS POOLS & STORAGE", font=F_HDR, fill="#38bdf8")
 
@@ -250,7 +316,6 @@ def render_frame(data: dict) -> bytes:
         draw_bar(d, 42, zy + 24, 560, 10, pct / 100.0, pct_color(pct))
         zy += 50
 
-    # Right panel: LXC Containers
     d.rounded_rectangle((644, 286, WIDTH - 24, 692), radius=10, fill="#111827", outline="#1e293b", width=2)
     lxcs = data["lxc"]
     running_cnt = sum(1 for c in lxcs if c.get("status") == "running")
@@ -274,62 +339,71 @@ def render_frame(data: dict) -> bytes:
     return im.tobytes()
 
 
+def stream_worker(path: str, w: int, h: int, fps: int, lock: threading.Lock, frames: dict, key: str):
+    cmd = [
+        "/usr/local/bin/ffmpeg",
+        "-hide_banner", "-loglevel", "warning",
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-profile:v", "main", "-pix_fmt", "yuv420p",
+        "-g", str(fps * 2), "-b:v", "1200k" if w >= 1280 else "400k",
+        "-f", "rtsp", "-rtsp_transport", "tcp",
+        f"{RTSP_BASE}/{path}",
+    ]
+    interval = 1.0 / fps
+    while True:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        try:
+            while True:
+                t0 = time.monotonic()
+                if proc.poll() is not None:
+                    break
+                with lock:
+                    buf = frames[key]
+                proc.stdin.write(buf)
+                proc.stdin.flush()
+                dt = time.monotonic() - t0
+                if dt < interval:
+                    time.sleep(interval - dt)
+        except BrokenPipeError:
+            pass
+        time.sleep(2)
+
+
 def main():
     if not PVE_TOKEN_ID or not PVE_TOKEN_SECRET:
         print("PVE_TOKEN_ID and PVE_TOKEN_SECRET must be set", file=sys.stderr)
         sys.exit(1)
 
-    cmd = [
-        "/usr/local/bin/ffmpeg",
-        "-hide_banner", "-loglevel", "warning",
-        "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
-        "-s", f"{WIDTH}x{HEIGHT}",
-        "-r", str(FPS),
-        "-i", "-",
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-tune", "zerolatency",
-        "-profile:v", "main",
-        "-pix_fmt", "yuv420p",
-        "-g", str(FPS * 2),
-        "-b:v", "1500k",
-        "-maxrate", "2000k",
-        "-bufsize", "3000k",
-        "-f", "rtsp",
-        "-rtsp_transport", "tcp",
-        RTSP_OUT,
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    init_data = {"ok": False, "err": "Loading Proxmox vitals...", "status": {}, "zfs": [], "lxc": [], "disks": []}
+    init_issues = evaluate_issues(init_data)
+    lock = threading.Lock()
+    frames = {
+        "vitals": render_frame(init_data, init_issues),
+        "disk": render_alert_card(init_issues["disk"]),
+        "space": render_alert_card(init_issues["space"]),
+        "ram": render_alert_card(init_issues["ram"]),
+        "cpu": render_alert_card(init_issues["cpu"]),
+    }
 
-    state_lock = threading.Lock()
-    state = {"frame": render_frame({"ok": False, "err": "Loading Proxmox vitals...", "status": {}, "zfs": [], "lxc": [], "disks": []})}
+    threading.Thread(target=stream_worker, args=("vitals", WIDTH, HEIGHT, FPS, lock, frames, "vitals"), daemon=True).start()
+    for key in ("disk", "space", "ram", "cpu"):
+        threading.Thread(target=stream_worker, args=(f"alert-{key}", AW, AH, ALERT_FPS, lock, frames, key), daemon=True).start()
 
-    def poll_loop():
-        while True:
-            data = fetch_vitals()
-            frame = render_frame(data)
-            with state_lock:
-                state["frame"] = frame
-            time.sleep(POLL_INTERVAL)
-
-    threading.Thread(target=poll_loop, daemon=True).start()
-    frame_interval = 1.0 / FPS
-
-    try:
-        while True:
-            t0 = time.monotonic()
-            if proc.poll() is not None:
-                sys.exit(proc.returncode or 1)
-            with state_lock:
-                frame = state["frame"]
-            proc.stdin.write(frame)
-            proc.stdin.flush()
-            elapsed = time.monotonic() - t0
-            if elapsed < frame_interval:
-                time.sleep(frame_interval - elapsed)
-    except BrokenPipeError:
-        sys.exit(1)
+    while True:
+        data = fetch_vitals()
+        issues = evaluate_issues(data)
+        new_frames = {
+            "vitals": render_frame(data, issues),
+            "disk": render_alert_card(issues["disk"]),
+            "space": render_alert_card(issues["space"]),
+            "ram": render_alert_card(issues["ram"]),
+            "cpu": render_alert_card(issues["cpu"]),
+        }
+        with lock:
+            frames.update(new_frames)
+        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":
